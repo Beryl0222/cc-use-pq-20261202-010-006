@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import fsum
 
 import numpy as np
@@ -10,6 +10,8 @@ import numpy as np
 from .alignment import prepared_align
 from .calibration import Calibration, Prepared, prepare
 from .contracts import Settings, Transect, WorkspaceLimit, exact_keys, immutable, integer, real, require
+from .cost import LocalCosts
+from .supervision import Confirmation, SupervisionPlan, plan_supervision
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,15 +25,17 @@ class FitOptions:
     max_change: float = 3.0
     minimum: int = 1
     strict: bool = False
+    confirmation_scale: float = 1.0
 
     def __post_init__(self) -> None:
         ints = {"iterations": (1, 100), "backtracks": (0, 25), "minimum": (1, 512)}
-        for field, bounds in ints.items():
-            object.__setattr__(self, field, integer(getattr(self, field), field, *bounds))
+        for field_, bounds in ints.items():
+            object.__setattr__(self, field_, integer(getattr(self, field_), field_, *bounds))
         rates = {"initial_rate": (1e-8, 10), "tolerance": (1e-12, 1),
-                 "ridge": (0, 1e6), "smoothness": (0, 1e6), "max_change": (1e-6, 1e6)}
-        for field, bounds in rates.items():
-            object.__setattr__(self, field, real(getattr(self, field), field, *bounds))
+                 "ridge": (0, 1e6), "smoothness": (0, 1e6), "max_change": (1e-6, 1e6),
+                 "confirmation_scale": (0.0, 1e6)}
+        for field_, bounds in rates.items():
+            object.__setattr__(self, field_, real(getattr(self, field_), field_, *bounds))
         require(isinstance(self.strict, bool), "strict 须为布尔值")
 
     @classmethod
@@ -44,11 +48,20 @@ class Example:
     scan: Transect
     weight: float = 1.0
     shift: float = 0
+    confirmations: tuple[Confirmation, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         require(isinstance(self.scan, Transect), "拟合样本须为观测")
         object.__setattr__(self, "weight", real(self.weight, "训练权重", 1e-8, 1e6))
         object.__setattr__(self, "shift", real(self.shift, "训练位移", -2e8, 2e8))
+        require(isinstance(self.confirmations, tuple), "人工确认须为列表")
+        require(all(isinstance(item, Confirmation) for item in self.confirmations),
+                "人工确认区间格式不符")
+        labels = [item.label for item in self.confirmations]
+        require(len(labels) <= 8 and len(set(labels)) == len(labels),
+                "人工确认数量不合法或名称重复")
+        for item in self.confirmations:
+            require(item.stop_row <= self.scan.count, "人工确认行号超出观测")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +80,7 @@ class FitResult:
     excluded: dict[str, str]
     history: tuple[Iteration, ...]
     stop: str
+    supervision: tuple[SupervisionPlan, ...] = ()
 
 
 @dataclass(slots=True)
@@ -114,6 +128,19 @@ class FitContext:
         require(not learning.strict or not self.excluded, "严格拟合不接受无法对齐的样本")
         self.examples = tuple(kept)
         self.weight = fsum(entry.weight for entry, _ in kept)
+        # 人工确认只依赖固定的有效掩码与廊道几何，与模板数值无关，故在拟合前
+        # 一次性完成可行性诊断；联合归约对象在每轮评估中复用。
+        self.supervision: tuple[SupervisionPlan, ...] = tuple(
+            plan_supervision(example.scan.station, example.confirmations, original, sample,
+                             replace(self.settings, shift=example.shift))
+            for example, sample in self.examples if example.confirmations)
+        self._plans = {plan.station: plan for plan in self.supervision}
+        # 联合 DP 额外保留一份多状态前向表与逐格命中掩码。
+        supervision_cells = fsum(
+            plan.reduction.band.cells * (plan.reduction.states + 1) * 8
+            for plan in self.supervision if plan.reduction is not None)
+        if supervision_cells > remaining:
+            raise WorkspaceLimit("人工确认的联合归约状态超过预算")
 
     def _regularization(self, delta: np.ndarray, derivative: bool) -> Objective:
         learning = self.learning
@@ -141,12 +168,39 @@ class FitContext:
             require(alignment.energy is not None, "数值更新改变了可达性")
             weight = example.weight / self.weight / (current.count + example.scan.count - 1)
             items.append(weight * alignment.energy)
-            if partial.derivative is not None:
+            if derivative:
                 assert alignment.left_gradient is not None
                 np.add(partial.derivative, weight * alignment.left_gradient, out=partial.derivative)
+            plan = self._plans.get(example.scan.station)
+            if plan is not None and plan.reduction is not None and plan.status == "applied":
+                self._apply_confirmation(features, sample, example, plan, alignment,
+                                         derivative, partial, items)
         if partial.derivative is not None:
             partial.derivative[~self.movable] = 0
         return Objective(fsum(items), partial.derivative)
+
+    def _apply_confirmation(self, features: Prepared, sample: Prepared, example: Example,
+                            plan: SupervisionPlan, alignment, derivative: bool,
+                            partial: Objective, items: list) -> None:
+        """联合路径权重相对完整路径族的自由能差，作为同航次确认的监督项。
+
+        系数用样本权重除以总样本权重，再乘以应用区间的平均强度；重复或被隔离
+        的区间不进入系数，因此多写同义范围不会放大同一航次的总权重。
+        """
+        cfg = replace(self.settings, shift=example.shift, gradient=derivative)
+        costs = LocalCosts(features, sample, cfg)
+        joint = plan.reduction.evaluate(costs, derivative)
+        require(joint.logz != float("-inf"), "人工确认的联合路径在迭代中变为不可达")
+        # 完整路径配分与对齐能量一致：energy = -T log Z。
+        full_logz = -alignment.energy / cfg.temperature
+        coefficient = (example.weight / self.weight) * plan.kappa * self.learning.confirmation_scale
+        penalty = -cfg.temperature * (joint.logz - full_logz)
+        items.append(coefficient * penalty)
+        if partial.derivative is not None:
+            assert alignment.left_gradient is not None and joint.left_gradient is not None
+            # 联合族期望局部代价导数减去完整族期望，即自由能差对模板特征的导数。
+            signal = joint.left_gradient - alignment.left_gradient
+            np.add(partial.derivative, coefficient * signal, out=partial.derivative)
 
     def move(self, current: Transect, direction: np.ndarray, rate: float) -> Transect:
         next_features = np.clip(current.features - rate * direction, self.low, self.high)
@@ -197,4 +251,4 @@ def fit_template(anchor: Transect, examples: Iterable[Example], calibration: Cal
             outcome = "step-unavailable"
             break
     return FitResult(profile, tuple(example.scan.station for example, _ in context.examples),
-                     context.excluded, tuple(history), outcome)
+                     context.excluded, tuple(history), outcome, context.supervision)

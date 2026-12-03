@@ -9,6 +9,7 @@ from .artifacts import Job
 from .calibration import Calibration, fit
 from .contracts import Settings, Transect, integer
 from .fieldcheck import Anchor, Reference
+from .supervision import Confirmation
 from .template import Example
 
 
@@ -52,7 +53,21 @@ def winter(seed: int = 85, count: int = 42) -> LakeSeason:
         if len(order) == 3:
             mask[size//3:size//3 + 2, index % len(order)] = False
         scan = Transect(f"复测{index}", tuple(names[j] for j in order), locations, values, mask)
-        observations.append(Example(scan, 1.0 + index / 10, shift))
+        # 两条连续水道各自的可信位置范围：行带互不相交，宽米距窗口保证联合可达。
+        # 第三条复测只确认其中一条（弱证据），模拟“有些记录只确认一个水道”。
+        cut = max(2, scan.count // 2)
+        confirmations = (
+            Confirmation("上游水道", 0, cut,
+                         float(scan.metres[0]), float(scan.metres[-1]),
+                         1.0 if index != 3 else 0.6),
+        )
+        if index != 3:
+            confirmations = (
+                confirmations[0],
+                Confirmation("下游水道", cut, scan.count,
+                             float(scan.metres[0]), float(scan.metres[-1]), 1.0),
+            )
+        observations.append(Example(scan, 1.0 + index / 10, shift, confirmations))
     calibration = fit([anchor, *(row.scan for row in observations)], names)
     first = observations[0].scan
     marks = tuple(Anchor(i, float(first.metres[i]-13), float(first.metres[i]+13))
@@ -84,5 +99,7 @@ def batch_document(scenario: LakeSeason) -> dict:
 
 def fit_document(scenario: LakeSeason) -> dict:
     return {"anchor": scenario.anchor.to_json(), "calibration": scenario.calibration.to_json(),
-            "samples": [{"scan": example.scan.to_json(), "weight": example.weight, "shift": example.shift}
+            "samples": [{"scan": example.scan.to_json(), "weight": example.weight,
+                         "shift": example.shift,
+                         "confirmations": [conf.to_json() for conf in example.confirmations]}
                         for example in scenario.samples]}

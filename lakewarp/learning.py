@@ -7,6 +7,7 @@ from pathlib import Path
 from .artifacts import checksum, encode, file_json, write_json
 from .calibration import Calibration
 from .contracts import Settings, Transect, exact_keys, integer, real, require
+from .supervision import Confirmation
 from .template import Example, FitOptions, Iteration, fit_template
 
 
@@ -27,9 +28,13 @@ class Training:
         require(isinstance(source, list) and 1 <= len(source) <= 512, "拟合样本数不合法")
         samples = []
         for row in source:
-            item = exact_keys(row, {"scan"}, {"weight", "shift"})
+            item = exact_keys(row, {"scan"}, {"weight", "shift", "confirmations"})
+            raw_confirmations = item.get("confirmations", [])
+            require(isinstance(raw_confirmations, list) and len(raw_confirmations) <= 8,
+                    "人工确认区间数量不合法")
+            confirmations = tuple(Confirmation.from_json(entry) for entry in raw_confirmations)
             samples.append(Example(Transect.from_json(item["scan"]),
-                                   item.get("weight", 1), item.get("shift", 0)))
+                                   item.get("weight", 1), item.get("shift", 0), confirmations))
         samples.sort(key=lambda sample: sample.scan.station)
         return cls(anchor, tuple(samples), calibration, Settings.from_json(data.get("settings", {})),
                    FitOptions.from_json(data.get("options", {})))
@@ -37,7 +42,9 @@ class Training:
     def document(self) -> dict:
         return {"anchor": self.anchor.to_json(), "calibration": self.calibration.to_json(),
                 "settings": asdict(self.settings), "options": asdict(self.options),
-                "samples": [{"scan": item.scan.to_json(), "shift": item.shift, "weight": item.weight}
+                "samples": [{"scan": item.scan.to_json(), "shift": item.shift,
+                             "weight": item.weight,
+                             "confirmations": [conf.to_json() for conf in item.confirmations]}
                             for item in self.samples]}
 
     def fingerprint(self) -> str:
@@ -81,17 +88,25 @@ class TrainingState:
     examples: tuple[str, ...]
     excluded: dict[str, str]
     rounds: tuple[Round, ...]
+    supervision: tuple[dict, ...] = ()
 
     def document(self) -> dict:
-        return {"schema": 1, "profile": self.profile.to_json(), "contract": self.contract,
+        return {"schema": 2, "profile": self.profile.to_json(), "contract": self.contract,
                 "examples": list(self.examples), "excluded": self.excluded,
+                "supervision": list(self.supervision),
                 "rounds": [asdict(round_) for round_ in self.rounds]}
 
     def summary(self) -> dict:
         last = self.rounds[-1]
+        applied = [row["station"] for row in self.supervision if row["status"] == "applied"]
+        conflicts = [row["station"] for row in self.supervision if row["status"] == "conflict"]
+        unreachable = [row["station"] for row in self.supervision if row["status"] == "unreachable"]
+        ambiguous = [row["station"] for row in self.supervision if row["status"] == "ambiguous"]
         return {"contract": self.contract, "profile_hash": last.profile_hash, "round": last.attempt,
                 "stop": last.stop, "examples": list(self.examples), "excluded": self.excluded,
-                "accepted_steps": len(last.steps), "last_loss": last.steps[-1].loss if last.steps else None}
+                "accepted_steps": len(last.steps), "last_loss": last.steps[-1].loss if last.steps else None,
+                "supervised": applied, "supervision_conflicts": conflicts,
+                "supervision_unreachable": unreachable, "supervision_ambiguous": ambiguous}
 
 
 def write_state(path: Path, state: TrainingState) -> None:
@@ -101,18 +116,27 @@ def write_state(path: Path, state: TrainingState) -> None:
 
 def read_state(path: Path, training: Training) -> TrainingState:
     wrapper = exact_keys(file_json(path), {"record", "digest"})
-    record = exact_keys(wrapper["record"], {"schema", "contract", "examples", "excluded", "rounds", "profile"})
-    require(wrapper["digest"] == checksum(encode(record)) and record["schema"] == 1, "模板状态指纹不符")
+    record = exact_keys(wrapper["record"],
+                        {"schema", "contract", "examples", "excluded", "rounds", "profile",
+                         "supervision"})
+    require(wrapper["digest"] == checksum(encode(record)) and record["schema"] == 2, "模板状态指纹不符")
     require(record["contract"] == training.fingerprint(), "训练样本、标定或规程与续跑记录不同")
     profile = Transect.from_json(record["profile"])
     samples = {entry.scan.station for entry in training.samples}
     names = record["examples"]
     excluded = record["excluded"]
+    supervision = record["supervision"]
     require(isinstance(names, list) and all(isinstance(v, str) for v in names)
             and isinstance(excluded, dict) and all(isinstance(v, str) for v in excluded.values()),
             "拟合样本清单格式不符")
     require(set(names).isdisjoint(excluded) and set(names).union(excluded) == samples
             and len(set(names)) == len(names), "拟合样本清单不能对应训练合同")
+    require(isinstance(supervision, list)
+            and all(isinstance(row, dict) and isinstance(row.get("station"), str)
+                    and isinstance(row.get("confirmations"), list) for row in supervision),
+            "人工确认诊断格式不符")
+    supervised_stations = {row["station"] for row in supervision}
+    require(supervised_stations <= samples, "人工确认诊断引用了合同外的观测")
     row = record["rounds"]
     require(isinstance(row, list) and 1 <= len(row) <= 1000, "拟合轮次不能核对")
     rounds = tuple(Round.from_json(item) for item in row)
@@ -121,7 +145,8 @@ def read_state(path: Path, training: Training) -> TrainingState:
         if i > 1 and stage.steps and rounds[i-2].steps:
             require(stage.steps[0].loss <= rounds[i-2].steps[-1].loss + 1e-12, "轮间目标不一致")
     require(rounds[-1].profile_hash == checksum(encode(profile.to_json())), "最新模板与轮次记录不一致")
-    return TrainingState(profile, record["contract"], tuple(names), excluded, rounds)
+    return TrainingState(profile, record["contract"], tuple(names), excluded, rounds,
+                         tuple(supervision))
 
 
 def train(contract: Training, current: TrainingState | None = None) -> TrainingState:
@@ -133,6 +158,11 @@ def train(contract: Training, current: TrainingState | None = None) -> TrainingS
                           contract.options, None if current is None else current.profile)
     if current:
         require(current.examples == fitted.examples and current.excluded == fitted.excluded, "续跑样本集合改变")
+    supervision = tuple(plan.report() for plan in fitted.supervision)
+    if current:
+        # 续算时确认材料与标定已由合同指纹固定；诊断结论必须可复现。
+        require(current.supervision == supervision, "续跑的人工确认诊断发生变化")
     fingerprint = checksum(encode(fitted.profile.to_json()))
     stage = Round(len(history)+1, fitted.stop, fitted.history, fingerprint)
-    return TrainingState(fitted.profile, digest, fitted.examples, fitted.excluded, (*history, stage))
+    return TrainingState(fitted.profile, digest, fitted.examples, fitted.excluded,
+                         (*history, stage), supervision)

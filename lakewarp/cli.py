@@ -13,7 +13,7 @@ import numpy as np
 from .alignment import Alignment
 from .artifacts import Artifact, Job, encode, file_json, load, replay, save, write_json
 from .batch import Pair, align_batch
-from .calibration import Calibration, fit
+from .calibration import Calibration, fit, prepare
 from .contracts import InvalidInput, Settings, Transect, exact_keys, integer, require
 from .corridor import corridor
 from .diagnostics import Direction, ablation, blockage, check_adjoint, conservation
@@ -21,6 +21,7 @@ from .fieldcheck import Reference, compare, evaluate
 from .events import Window, crossing_probability
 from .sensitivity import Adjustment, directional
 from .learning import Training, read_state, train, write_state
+from .supervision import diagnose_examples
 from .synthetic import batch_document, fit_document, winter
 from .transport import Transport, transition
 
@@ -59,6 +60,21 @@ def _train(args: argparse.Namespace) -> int:
     state = train(config, previous)
     write_state(args.output, state)
     _report(state.summary())
+    return 0
+
+
+def _diagnose(args: argparse.Namespace) -> int:
+    config = Training.from_json(file_json(args.input))
+    anchor = prepare(config.anchor, config.calibration)
+    plans = diagnose_examples(anchor, config.samples, config.settings)
+    usable = sorted(plan.station for plan in plans if plan.status == "applied")
+    blocked = sorted(plan.station for plan in plans if plan.status != "applied")
+    _report({
+        "contract": config.fingerprint(),
+        "usable_supervised_samples": usable,
+        "blocked_samples": blocked,
+        "plans": [plan.report() for plan in plans],
+    })
     return 0
 
 
@@ -205,6 +221,9 @@ def _cli() -> argparse.ArgumentParser:
     learn.add_argument("output", type=Path)
     learn.add_argument("--resume", type=Path)
     learn.set_defaults(run=_train)
+    diagnose = modes.add_parser("diagnose", help="在拟合前诊断人工确认的可行性与可用样本")
+    diagnose.add_argument("input", type=Path)
+    diagnose.set_defaults(run=_diagnose)
     audit = modes.add_parser("audit", help="核对可达性、守恒和梯度")
     audit.add_argument("input", type=Path)
     audit.add_argument("--direction", type=Path)

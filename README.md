@@ -15,9 +15,20 @@ python -m lakewarp project ./example/aligned.npz ./example/signal.json ./example
 python -m lakewarp batch ./example/batch.json ./example/batch-out --workers 2
 python -m lakewarp train ./example/training.json ./example/fitted.json
 python -m lakewarp train ./example/training.json ./example/fitted.json --resume ./example/fitted.json
+python -m lakewarp diagnose ./example/training.json
 ```
 
-`python -m lakewarp --help` 列出其他入口。各子命令都有帮助。 `audit` 用于区分几何廊道、缺少共同可用波段与路径中断，加入 `--direction` 可核查特征梯度。 `crossing` 接受区间列表，每项含 `label, start_row, stop_row, low, high`，行号为从零起算的半开区间，距离为闭区间。报告为路径至少一次穿过范围的概率。 `sensitivity` 对固定网格和缺测掩码的连续参数做方向差分。
+`python -m lakewarp --help` 列出其他入口。各子命令都有帮助。 `audit` 用于区分几何廊道、缺少共同可用波段与路径中断，加入 `--direction` 可核查特征梯度。 `crossing` 接受区间列表，每项含 `label, start_row, stop_row, low, high`，行号为从零起算的半开区间，距离为闭区间。报告为路径至少一次穿过范围的概率。 `sensitivity` 对固定网格和缺测掩码的连续参数做方向差分。 `diagnose` 在拟合前逐条样带核对人工确认：哪些区间命中原确认、哪些因真正不可达被排除、哪些因联合冲突或登记问题暂未应用，并列出可用于监督训练的样带。
+
+## 人工确认的联合监督
+
+训练样本可携带 `confirmations` 列表，每项含 `label, start_row, stop_row, low, high` 与可选 `strength`（`(0,1]`，缺省为 1）。行号是前期样带的半开行带，距离是后期米坐标闭区间。同一观测（航次）内的多条确认必须由**同一条候选路径**同时满足：联合归约在原路径族上按“已命中第几条区间”维护多状态前向/后向动态规划，得到同时命中全部应用区间的路径配分、格点联合占用概率及其对模板特征的梯度。
+
+- `strength=1` 为硬确认。若各硬确认单独可达却不存在共同路径，该次观测的监督部分标记为 `conflict`，其对齐自由能等其他证据仍照常参与训练。
+- `strength<1` 为弱证据，按贪心方式加入：能与已选区间由同一条路径支持才参与，否则记为 `ambiguous`（原因 `joint-conflict`）并隔离。应用区间的平均强度作为该航次监督项系数，部分影响学习而不掩盖冲突。
+- 完全相同的范围重复登记记为 `duplicate-range`，行带相交的登记记为 `overlapping-range`，两者都进 `ambiguous` 且不重复计权——多写同义范围不会放大同一航次的总权重。无人工确认的样带照常参与对齐训练。
+- 监督项是联合路径配分相对完整路径配分的自由能差 `-T(log Z_联合 - log Z_全)`，其梯度为联合路径权重与完整路径权重下局部代价导数之差，从联合路径权重回传到模板特征；`FitOptions.confirmation_scale` 为全局监督系数，置 0 即退化为原无监督拟合并逐位一致。各航次仍沿用各自的学习坐标、位移与样本权重。
+- 诊断状态分三类：`applied`（命中并参与）、`unreachable`（区间真正不可达，附 `outside-corridor / no-supported-cell / missing-route` 原因）、`ambiguous`（有歧义暂不应用）。逐轮损失、步长、梯度范数写入可续算状态，状态升级为 schema 2 并新增 `supervision` 块；确认材料、标定或规程任一变化都会改变训练合同指纹，续算将被拒绝。
 
 ## 数据与数值口径
 
